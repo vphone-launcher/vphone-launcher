@@ -1,0 +1,933 @@
+#!/usr/bin/env python3
+"""ios: run and look into iPhone apps on the native iPhone.
+
+  ios devices                  the phones here
+  ios setup [MODEL | FILE.ipsw] [--ios VERSION] [--model MODEL]
+                               the first step: makes the iOS of an iPhone ("iPhone 16") ready here from Apple's download (12 GB; or from the file, if you have it) and a clean phone in it
+  ios systems [--all] [--json] the iPhones and iPads that a device here can be, and what is ready (--all: with every iOS version)
+  ios create NAME [--model 'iPhone 17'] [--ios VERSION | --from DEVICE]
+                               a new phone: clean, with the newest iOS here or VERSION, or a copy of one that is off
+                               (--slim: as `ios slim on`, and without most of Apple's apps; with --all-apps: with them)
+  ios rename DEVICE NAME | delete DEVICE [--yes]
+  ios -d DEVICE COMMAND        which phone any command is for; without it: the one that runs, or else the one that ran last
+  ios start                    start the phone and its window (nothing happens if it runs; --no-window: only the phone)
+  ios stop | status
+  ios app                      the app: all phones in one window
+  ios run WHAT [--all] [--release]
+                                     WHAT is an Xcode project or a Swift package with an xtool.yml (it is built; --release: optimized; --target NAME: which app of the project),
+                               an .app or an .ipa: install it, open it, follow what it
+                               says until it ends or Ctrl-C; a crash is shown with functions and source lines. --all: Apple's libraries' messages too
+  ios debug WHAT [-- LLDB ARGS]  the same in Apple's debugger, lldb: it stands before the app's own code; set breakpoints, then `c`
+  ios debug WHAT --attach      the app that already runs: it stops where it is, and goes on when the debugger is left (WHAT: a project, or an app's name)
+  (--window with `ios debug`: in a terminal window of its own)
+  ios logs APP [--all]         open nothing, only follow
+  ios apps                     the apps that are not Apple's (--all: every app)
+  ios open APP [--follow] | close APP | remove APP | url URL
+  ios shot [FILE.png]          a picture of the screen
+  ios tap X Y [SECONDS] | drag X Y X2 Y2 | home      X and Y from 0 to 1, in the picture as `ios shot` shows it
+  ios fold [open | half | closed]          a phone that folds; without a word: how it is
+  ios turn [right | left | upside-down | upright | next | back]     turns the device; without a word: how it is
+  ios slim [on | off] [--keep search,photos]         a device that needs less memory: services an app seldom needs do not start, from its next start on; without a word: how it is, and what there is to keep
+  ios report                   what an issue on GitHub needs: this computer, the devices, and the end of the log, without your name
+  ios files APP                where the app's data is on this computer
+  ios set [NAME VALUE]         settings to try an app with, which take effect at once; without words: how they are
+                               appearance light|dark, text-size 1 to 12 (4 is normal), and on|off: bold-text, contrast, reduce-motion, reduce-transparency,
+                               auto-lock (off on a new phone; on: after a minute, or give the seconds, 30 or more)
+APP is a bundle id or the app's name."""
+import glob, hashlib, http.client, json, math, os, plistlib, re, shlex, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, zipfile, zlib
+try: import fcntl
+except ImportError: pass                                                           # Windows
+R = os.path.dirname(os.path.realpath(__file__)); VIEW = R + '/build/view'; APP = R + '/build/vphone'; D = LOG = S = None
+sys.path.append(R + '/tools')
+# Phones and iOS versions are kept apart from the program: in ~/.local/share/vphone-launcher (Windows: AppData/Local/vphone-launcher), or beside the program where that is a git checkout.
+DATA = os.path.realpath(os.environ.get('VPHONE_LAUNCHER_DATA') or (R if os.path.exists(R + '/.git') else (os.environ.get('XDG_DATA_HOME') or os.environ.get('LOCALAPPDATA') or os.path.expanduser('~/.local/share')) + '/vphone-launcher'))
+HOME = DATA + '/devices'; CACHE = R + '/build' if DATA == R else DATA + '/cache'
+def die(s): sys.exit('ios: ' + s)
+def os_of(model): return 'iPadOS' if model.startswith('iPad') else 'iOS'          # what Apple calls the system of an iPad
+# ---- the phones: a folder each in devices/ ------------------------------------------------------------------------------------
+# device.json {name, model, ios, system}, data (the phone's disk; on btrfs a subvolume, with another at var/mobile: iOS wants its users on a volume of
+# their own), run.log, boot, and the sockets of a boot. The files of an iOS version are the same for all
+# its phones: a folder in systems/, which `system` names (without it: root), with the disk of a clean phone, `new`, for `ios create` to copy.
+def environ(p):
+    try: return dict(x.split('=', 1) for x in open(f'/proc/{p}/environ', errors='replace').read().split('\0') if '=' in x)
+    except OSError: return {}
+def system(x): return os.path.realpath(f"{DATA}/systems/{x['system']}" if x.get('system') else DATA + '/root')
+def systems():                                                                # those with a clean phone to copy, the newest iOS first
+    r = []
+    for f in glob.glob(DATA + '/systems/*/new/device.json') + glob.glob(DATA + '/root/base/device.json'):
+        try: r.append((os.path.dirname(f), json.load(open(f))))
+        except (OSError, ValueError): pass
+    return sorted(r, key=lambda y: ([int(n) for n in re.findall(r'\d+', y[1]['ios'])], y[1]['build'], 'system' in y[1]), reverse=True)
+def matching(pattern, d): return [int(p) for p in subprocess.run(['pgrep', '-f', pattern], capture_output=True, text=True).stdout.split() if environ(p).get('IOSRUN_DEVICE') == d]
+def boot(d): return matching('^build/iosrun /sbin/launchd', d)
+def memory(p):                                                                # of the whole boot, without what Linux could drop
+    try: c = open(f'/proc/{p}/cgroup').read().strip().split('::')[1]; m = dict(l.split() for l in open(f'/sys/fs/cgroup{c}/memory.stat')); return int(m['anon']) + int(m['shmem'])
+    except (OSError, KeyError, IndexError, ValueError): return 0
+def devices():
+    r = []
+    for i in sorted(os.listdir(HOME)) if os.path.isdir(HOME) else []:
+        try: x = json.load(open(f'{HOME}/{i}/device.json'))
+        except (OSError, ValueError): continue
+        d = f'{HOME}/{i}'; p = boot(d); r.append({'id': i, **x, 'on': bool(p), 'memory': memory(p[0]) if p else 0, 'last': os.path.getmtime(d + '/boot') if os.path.exists(d + '/boot') else 0})
+    return r
+def device(n):
+    a = devices(); m = [x for x in a if x['id'] == n] or [x for x in a if x['name'].lower() == n.lower()]
+    return m[0] if m else die(f'no phone called {n} (ios devices)')
+def pick(n):
+    global D, LOG, S; e = os.environ.get('IOSRUN_DEVICE')
+    if n or e: x = device(n or os.path.basename(e))
+    else:
+        a = devices(); on = [y for y in a if y['on']]
+        if len(on) > 1: die('more than one phone runs, say which with -d: ' + ', '.join(y['name'] for y in on))
+        x = on[0] if on else max(a, key=lambda y: y['last']) if a else die('there is no phone yet (ios create NAME)')
+    D = f"{HOME}/{x['id']}"; LOG = D + '/run.log'; os.environ['IOSRUN_DEVICE'] = D; S = os.environ['IOSRUN_SYSTEM'] = system(x); os.environ['IOSRUN_NAME'] = x['name']; return x
+def called(name):
+    name = name.strip()
+    if not name or len(name) > 40 or any(ord(c) < 32 for c in name): die('a name has 1 to 40 characters')
+    if any(x['name'].lower() == name.lower() for x in devices()): die(f'there is a phone called {name} already')
+    return name
+def volume(*a):
+    x = subprocess.run(['btrfs', 'subvolume', *a], capture_output=True, text=True)
+    if x.returncode: raise OSError(x.stderr.strip() or 'btrfs failed')
+def btrfs(d): return not os.environ.get('VPHONE_LAUNCHER_PLAIN') and shutil.which('btrfs') and os.stat(d).st_ino == 256 and subprocess.run(['stat', '-f', '-c', '%T', d], capture_output=True, text=True).stdout.strip() == 'btrfs'   # a subvolume
+READ = ('/var/containers/Bundle/', '/var/MobileAsset/AssetsV2/')                                   # apps and assets: a phone replaces these files, but does not write in them
+def clone(a, b):
+    """Both volumes of a phone's disk. On btrfs that costs no space until they differ. Elsewhere it is a copy, whose blocks are shared if the disk can do that (XFS); if not, the files in READ
+    are shared under a second name (the engine gives a phone that writes to one a file of its own)."""
+    if btrfs(a) and btrfs(a + '/var/mobile'):
+        try: volume('snapshot', a, b)
+        except OSError: pass                                                    # to another disk
+        else: os.rmdir(b + '/var/mobile'); return volume('snapshot', a + '/var/mobile', b + '/var/mobile')
+    how = {'shared': True}
+    def file(x, y):
+        if how['shared']:
+            try:
+                with open(x, 'rb') as f, open(y, 'wb') as g: fcntl.ioctl(g, 0x40049409, f.fileno())
+                shutil.copystat(x, y); return y
+            except OSError: how['shared'] = False
+        if x.startswith(tuple(a + r for r in READ)):
+            try:
+                if os.path.exists(y): os.unlink(y)
+                os.link(x, y); return y
+            except OSError: pass
+        return shutil.copy2(x, y)
+    odd = lambda d, names: [n for n in names if not stat.S_IFMT(os.lstat(f'{d}/{n}').st_mode) in (stat.S_IFREG, stat.S_IFDIR, stat.S_IFLNK)]    # sockets of the last start
+    try: shutil.copytree(a, b, symlinks=True, ignore=odd, copy_function=file)
+    except shutil.Error as e: raise OSError(e.args[0][0][2])
+def erase(d):
+    d = os.path.realpath(d)
+    if os.path.dirname(d) != os.path.realpath(HOME): die('not a phone: ' + d)
+    g = f'{HOME}/.gone-{os.getpid()}'; os.rename(d, g); wipe(g)                 # out of sight first: it takes a second
+def wipe(d): subprocess.run(['chmod', '-R', 'u+rwX', d], capture_output=True); shutil.rmtree(d)
+def offers():                                                                 # every iPhone that `ios setup` can make here, and whether it has
+    here = [x for _, x in systems()]; have = {x.get('system') for x in here}; size = {m['machine']: m for m in json.load(open(R + '/firmware/models.json'))}
+    l = json.load(open(R + '/firmware/versions.json'))['systems']; ids = {x['id'] for x in l}; l += [{**x, 'id': x['system']} for x in here if x.get('system') and x['system'] not in ids]      # made from a file with a version that is not in the list
+    return [{k: x[k] for k in ('id', 'model', 'machine', 'ios', 'build')} | {'ready': x['id'] in have, 'tested': bool(x.get('tested')), 'inches': size.get(x['machine'], {}).get('inches', '')} for x in l]
+COURSE = None
+class Course(threading.Thread):
+    """Tells how far a creation is, all its steps in one number, which the app shows as a bar. steps: (what is said, the seconds it takes here). A copy knows how far it is; what iOS does by itself
+    does not, so that is told from the time it usually takes, and slows down when it takes longer."""
+    def __init__(s, steps): super().__init__(daemon=True); s.steps = steps; s.i = -1; s.since = time.monotonic(); s.real = None; s.top = 0; s.line = ''; s.lock = threading.Lock(); s.over = threading.Event(); s.tty = sys.stdout.isatty()
+    def __enter__(s):
+        global COURSE; COURSE = s; s.start(); return s
+    def __exit__(s, *e):
+        global COURSE; COURSE = None; s.over.set(); s.join()
+        if s.tty: print('\r' + ' ' * 60 + '\r', end='', flush=True)
+    def go(s, what):
+        with s.lock: s.i = next(n for n, x in enumerate(s.steps) if n > s.i and x[0] == what); s.since = time.monotonic(); s.real = None
+        s.say()
+    def say(s):
+        with s.lock: print(('\r' + ' ' * 60 + '\r' if s.tty else '') + s.steps[s.i][0], flush=True); s.line = ''
+    def at(s, percent): s.real = percent / 100
+    def far(s):                                                                 # percent, seconds left
+        if s.i < 0: return 0, sum(x[1] for x in s.steps)
+        usual = s.steps[s.i][1]; x = (time.monotonic() - s.since) / usual; part = s.real if s.real is not None else .9 * x if x < 1 else 1 - .1 * math.exp(1 - x)
+        left = usual * (1 - part) + sum(x[1] for x in s.steps[s.i + 1:]); s.top = max(s.top, min(99, int(100 - 100 * left / sum(x[1] for x in s.steps)))); return s.top, left if s.real is not None or x < 1.1 else None      # None: nobody knows
+    def run(s):
+        while not s.over.wait(1):
+            with s.lock:
+                p, left = s.far(); l = f'  Creating it: {p} %, ' + ('it takes longer than usual' if left is None else f'about {math.ceil(left / 60)} min left' if left > 60 else 'less than a minute left')
+                if l != s.line: s.line = l; print('\r' + l.ljust(59) if s.tty else l, end='' if s.tty else '\n', flush=True)
+FINISH, PICTURE, STRIP, LIST, COPY = 'Finishing iOS after its first start, once', 'Saving its wallpaper, once', 'Making a slim system, once for this iOS', 'Starting it, so that iOS lists its apps anew, once', 'Copying its files'
+def ahead(clean, slim):
+    """The steps of a new device, with the seconds each takes: measured on the PC this is made on, for Linux less often."""
+    long = {FINISH: 400, PICTURE: 160, STRIP: 35, LIST: 245, COPY: 25} if os.name == 'nt' else {FINISH: 150, PICTURE: 60, STRIP: 5, LIST: 100, COPY: 3}; make = slim and not slimmed(clean)
+    l = ([FINISH] if not migrated(clean) else []) + ([PICTURE] if (make or not migrated(clean)) and not pictured(clean) else []) + ([STRIP, LIST] if make else []) if make or not slim else []
+    return [(x, long[x]) for x in l + [COPY]]
+def create(name, source, version=None, kind=None, slim=None, everything=False):
+    name = called(name); f = device(source) if source else None; a = [y[0] for y in systems() if not version or version in (y[1]['ios'], y[1]['build'], y[1].get('system'))]
+    if kind:
+        w = kind.strip().lower(); kind = next((x['model'] for x in offers() if w in (x['model'].lower(), x['model'].lower().removeprefix('iphone '))), None) or die(f'there is no {kind.strip()} (ios systems)')
+        if f and f['model'] != kind: die(f"a copy of {f['name']} is an {f['model']} too: make a new phone for another model")
+        a = [y[0] for y in systems() if y[0] in a and y[1]['model'] == kind]
+        if not f and not a: die(f'{os_of(kind)} for {kind} is not here yet: ios setup "{kind}"')
+    if not f and not a: die(f'there is no clean phone with iOS {version} (ios systems)' if version else 'there is no clean phone to start from: ios setup makes one, or use --from DEVICE')
+    old = f"{HOME}/{f['id']}" if f else a[0]
+    if f and f['on']: die(f"{f['name']} runs: stop it first, a copy of a disk in use would be damaged")
+    less = slim is not None and not f and not everything
+    with Course(ahead(old, less) if not f else [(COPY, 25)]) as course:
+        if less: old = slim_base(old)
+        elif not f: finished(old)
+        course.go(COPY); i = placed(name, old, slim)
+    print(f'{name} is ready: ios -d {i} start')
+def placed(name, old, slim):
+    """A new device, as a copy of another's folder."""
+    k = re.sub('[^a-z0-9]+', '-', name.lower()).strip('-')[:20] or 'phone'; i = k; n = 2
+    while os.path.exists(f'{HOME}/{i}'): i = f'{k}-{n}'; n += 1
+    d = f'{HOME}/{i}'; os.makedirs(d); x = json.load(open(old + '/device.json')); x['name'] = name
+    if slim is not None: x['slim'] = slim
+    try: clone(old + '/data', d + '/data'); open(d + '/device.json', 'w').write(json.dumps(x, indent=1))
+    except OSError as e: erase(d); die(f'it could not be made: {e}')
+    return i
+def migrated(d):
+    """Whether iOS has finished its work after the first start, and noted that: a phone that was stopped before does it again, for minutes, with the Apple logo, and so does each copy of it."""
+    try: return plistlib.load(open(d + '/data/var/mobile/Library/Preferences/com.apple.migration.plist', 'rb')).get('LastSystemVersion') == json.load(open(d + '/device.json'))['build']
+    except (OSError, ValueError, KeyError, plistlib.InvalidFileException): return False
+def pictured(d):
+    """Whether a phone has saved the picture of its wallpaper: only a full phone draws one, and a slim one, a copy of it, shows it."""
+    return bool(glob.glob(d + '/data/var/mobile/Containers/Data/Application/*/Library/Application Support/PRBPosterExtensionDataStore/*/Extensions/*/configurations/*/versions/*/scratch/SnapshotCache.cachedb/*'))
+def first_start(d, system, least, most):
+    """Starts a phone that others will be copies of, until iOS has done what it had to, and stops it. What is set for it here is set back."""
+    global D, LOG, S; was = D, LOG, S, dict(os.environ); D = d; LOG = D + '/run.log'; S = system
+    try:
+        os.environ.update(IOSRUN_DEVICE=D, IOSRUN_SYSTEM=S, IOSRUN_NAME='new')
+        if runs(): stop(); time.sleep(1)                                          # of one that was cut off
+        try: begin(); COURSE and COURSE.say(); ready(900); awake(); settle(least, most)      # said again: begin may have said that it translates
+        finally: stop(); time.sleep(2)
+        for x in os.listdir(D):
+            if x not in ('data', 'device.json'): os.unlink(f'{D}/{x}')
+    finally: D, LOG, S = was[:3]; os.environ.clear(); os.environ.update(was[3])
+def settle(least, most):
+    t = time.monotonic()
+    while not migrated(D) and time.monotonic() - t < 1200:
+        if not runs(): die('the phone has stopped')
+        time.sleep(2)
+    t = time.monotonic()
+    while json.load(open(D + '/device.json')).get('slim') is None and not pictured(D) and time.monotonic() - t < 120 and runs(): time.sleep(2)
+    calm(least, most)
+def finished(clean, picture=False):
+    """Versions before 0.2.0 could stop a clean phone too early: that is made good once. picture: that of its wallpaper too, which often comes only at the start after."""
+    if migrated(clean) and (pictured(clean) or not picture): return
+    lock = clean + '.pid'
+    if os.path.exists(lock) and environ(int(open(lock).read() or 0)): die('the clean phone is being finished already: try again when it is ready')
+    open(lock, 'w').write(str(os.getpid()))
+    try:
+        for n in range(2):
+            COURSE.go(PICTURE if n or migrated(clean) else FINISH)
+            first_start(clean, os.path.dirname(clean), 10, 60)
+            if n or COURSE.steps[COURSE.i][0] == PICTURE or pictured(clean): break
+    finally: os.unlink(lock)
+def slimmed(clean):
+    """Whether the slim system beside a clean phone is there and good. Else it is made again: iOS puts missing apps back while it finishes."""
+    from slim import apps; b = os.path.dirname(clean) + '/slim'; return os.path.exists(b + '/device.json') and migrated(b) and not apps(b)
+def slim_base(clean):
+    """The clean phone that new slim ones are copies of: without the apps in tools/slim.py, and started once since. It is made at the first slim phone of an iOS."""
+    global D; from slim import without_apps; b = os.path.dirname(clean) + '/slim'
+    if slimmed(clean): return b
+    finished(clean, True)
+    t = b + '.part'; lock = t + '.pid'
+    if os.path.exists(lock) and environ(int(open(lock).read() or 0)): die('the slim system is being made already: try again when it is ready')
+    open(lock, 'w').write(str(os.getpid())); was = D
+    try:
+        if os.path.exists(t): D = t; stop(); time.sleep(1); wipe(t)             # of one that was cut off
+        COURSE.go(STRIP); os.makedirs(t); clone(clean + '/data', t + '/data'); without_apps(t, wipe)
+        x = json.load(open(clean + '/device.json')); x['slim'] = []; open(t + '/device.json', 'w').write(json.dumps(x, indent=1))
+        COURSE.go(LIST)
+        first_start(t, os.path.dirname(clean), 15, 60)
+        if os.path.exists(b): D = b; stop(); wipe(b)
+        settled(t, b); return b
+    finally: D = was; os.unlink(lock)
+def settled(a, b):
+    for i in range(50):                                                         # Windows refuses while somebody, the app or a virus scanner, reads a file in it
+        try: return os.rename(a, b)
+        except PermissionError:
+            if i == 49: raise
+            time.sleep(.2)
+def rename(x, name):
+    if name.strip().lower() != x['name'].lower(): name = called(name)
+    f = f"{HOME}/{x['id']}/device.json"; j = json.load(open(f)); j['name'] = name.strip(); open(f + '.new', 'w').write(json.dumps(j, indent=1)); os.replace(f + '.new', f)
+def delete(x, yes):
+    if x['on']: die(f"{x['name']} runs: stop it first")
+    if not yes and input(f"Delete {x['name']} with all its apps and data? This cannot be undone. [y/N] ").strip().lower() not in ('y', 'yes'): return print('nothing was deleted')
+    erase(f"{HOME}/{x['id']}"); print(f"{x['name']} is deleted")
+class Phone(http.client.HTTPConnection):
+    def __init__(s, t=15): super().__init__('localhost', timeout=t)
+    def connect(s): s.sock = socket.socket(socket.AF_UNIX); s.sock.settimeout(s.timeout); s.sock.connect(D + '/vsock.1339')
+def ask(m, t=15, quiet=False, locked=False, **p):
+    try: c = Phone(t); c.request('POST', '/v1/rpc', json.dumps({'method': m, 'params': p}), {'Content-Type': 'application/json'}); r = json.loads(c.getresponse().read())
+    except (OSError, http.client.HTTPException, ValueError) as e: raise ConnectionError(e)
+    if 'error' in r and locked and r['error'].get('code') == 'device_locked': return 'locked'
+    if 'error' in r and quiet: return None
+    if 'error' in r: die(r['error'].get('message', str(r['error'])))
+    return r['result']
+def launch(quiet=False, **p):
+    """Opens an app; a phone at its lock screen is unlocked first."""
+    for i in range(6):
+        for t in range(60):                                                    # iOS starts the helper once more while it starts itself: then it does not answer for some seconds
+            try: r = ask('apps.launch', 60, quiet, locked=i < 5, **p); break
+            except ConnectionError:
+                if t == 59 or not runs(): raise
+                time.sleep(1)
+        if r != 'locked': return r
+        if i: subprocess.run([VIEW, 'key', '12', '0x40']); time.sleep(1)                 # the swipe alone did not do: the screen is off
+        subprocess.run([VIEW, 'touch', '.5', '.995', '.5', '.3', '200']); time.sleep(1.5)
+def runs(): return bool(boot(D))
+# The inner screen's picture lies on its side in the display: its top is at the display's left. `fold` in the phone's folder tells the app how far it is open.
+def unfolded():
+    try: return int(open(D + '/fold').read()) >= 90
+    except (OSError, ValueError): return False
+# A device that is held sideways: `turn` in its device.json is how far its picture has to be turned to the right to be seen upright, which a frame turned as far does.
+SIDES = {'upright': 0, 'right': 90, 'upside-down': 180, 'left': 270}
+def turn(to=None):
+    f = D + '/device.json'; j = json.load(open(f)); n = j.get('turn', 0)
+    if to is None: return n
+    if unfolded(): die('an unfolded device cannot be turned yet: ios fold closed')
+    n = {'next': (n + 90) % 360, 'back': (n + 270) % 360}.get(to, SIDES.get(to))
+    def feel(v): ask('settings.set', domain='com.apple.backboardd', key='VPhoneAccelerometerOrientation', value=v, type='int'); ask('notify.post', name='com.vphone.motion.accelerometer.changed')     # what the motion sensor feels
+    feel(n)
+    j['turn'] = n; open(f + '.new', 'w').write(json.dumps(j, indent=1)); os.replace(f + '.new', f)
+    for i in range(8):                                                         # soon after a start iOS may miss it, and iOS 27 does not hear it: then the helper asks iOS. An iPhone's home screen stays upright, and so do some apps
+        time.sleep(.15)
+        if (ask('display.orientation', quiet=True) or {}).get('degrees') == n: return n
+    if not ask('display.rotation', 40, quiet=True, orientation={0: 'portrait', 90: 'landscape-left', 180: 'upside-down', 270: 'landscape-right'}[n]): feel(n)     # refused: the helper has put the sensor back
+    return n
+def no_radio():
+    """An iOS that was set up before tools/services.py left wifip2pd out: it is taken out of its list of services now."""
+    f = os.environ['IOSRUN_SYSTEM'] + '/launchd.plist'; k = '/System/Library/LaunchDaemons/com.apple.wifip2pd.plist'
+    try:
+        raw = open(f, 'rb').read()
+        if k.encode() not in raw: return
+        x = plistlib.loads(raw); x['LaunchDaemons'].pop(k, None); open(f + '.new', 'wb').write(plistlib.dumps(x, fmt=plistlib.FMT_BINARY if raw[:6] == b'bplist' else plistlib.FMT_XML, sort_keys=False)); os.replace(f + '.new', f)
+    except (OSError, ValueError, KeyError): pass
+def no_dictation():
+    """iOS keeps a table of the languages that can be dictated without a network. It is missing here, for there is no microphone, and then an app with a field for an address or a server
+    (.keyboardType(.URL)) asks for it over and over and takes no touch any more. An empty table is an answer. The device is off."""
+    p = D + '/data/var/mobile/Library/Preferences/com.apple.assistant.support.plist'; k = 'Offline Dictation Status'
+    try:
+        x = plistlib.load(open(p, 'rb'))
+        if k in x: return
+        x[k] = {}; b = plistlib.dumps(x, fmt=plistlib.FMT_BINARY)
+        with open(p, 'r+b') as o: o.write(b); o.truncate()                      # the same file, as below
+    except (OSError, ValueError): pass
+def upright_again():
+    """A device starts upright, however it was held when it stopped. It is off."""
+    f = D + '/device.json'; j = json.load(open(f)); p = D + '/data/var/mobile/Library/Preferences/com.apple.backboardd.plist'
+    if not j.pop('turn', 0): return
+    try:
+        x = plistlib.load(open(p, 'rb')); x.pop('VPhoneAccelerometerOrientation', None); b = plistlib.dumps(x, fmt=plistlib.FMT_BINARY)
+        with open(p, 'r+b') as o: o.write(b); o.truncate()                      # the same file: its owner in iOS is kept with it
+    except (OSError, ValueError): pass
+    open(f + '.new', 'w').write(json.dumps(j, indent=1)); os.replace(f + '.new', f)
+def lies(): return (json.load(open(D + '/device.json')).get('turn', 0) + (90 if unfolded() else 0)) % 360
+def folds(): return json.load(open(D + '/device.json')).get('machine', 'iPhone19,4') == 'iPhone19,4'
+def fold(to=None):
+    if not folds(): die('this iPhone does not fold')
+    if to in ('open', 'half') and not unfolded() and turn(): turn('upright')
+    def drawn():                                                              # how many pictures the display has shown
+        t = tempfile.mktemp(suffix='.ppm'); m = re.search(r'frame (\d+)', subprocess.run([VIEW, t], capture_output=True, text=True).stdout); os.path.exists(t) and os.unlink(t); return m and m[1]
+    was = round((ask('display.orientation', quiet=True) or {}).get('fold_angle') or 0) if to else 0
+    if to and was != {'open': 180, 'half': 100, 'closed': 0}[to]:
+        for go in (to, 'half' if to != 'half' else 'open', to):               # now and then iOS turns the display without a new picture: then once more, by way of another angle
+            n = drawn(); ask('display.posture', 40, position={'half': 'book'}.get(go, go)); t = time.monotonic()
+            while drawn() == n and time.monotonic() - t < 1.5: time.sleep(.1)
+            if go == to and drawn() != n: break
+    a = round((ask('display.orientation', quiet=True) or {}).get('fold_angle') or 0); open(D + '/fold.new', 'w').write(str(a)); os.replace(D + '/fold.new', D + '/fold'); return a
+# ---- settings to try an app with: iOS's own, written where its Settings app does, with the word that they have changed ---------------
+SIZES = ['XS', 'S', 'M', 'L', 'XL', 'XXL', 'XXXL', 'AccessibilityM', 'AccessibilityL', 'AccessibilityXL', 'AccessibilityXXL', 'AccessibilityXXXL']
+SWITCHES = {'bold-text': ('EnhancedTextLegibilityEnabled', 'enhance.text.legibility'), 'contrast': ('DarkenSystemColors', 'darken.system.colors.enabled'),
+    'reduce-motion': ('ReduceMotionEnabled', 'reduce.motion'), 'reduce-transparency': ('EnhancedBackgroundContrastEnabled', 'enhance.background.contrast')}
+STYLE, TEXT, ACCESS = 'com.apple.uikitservices.userInterfaceStyleMode', 'com.apple.UIKit', 'com.apple.Accessibility'
+NEVER = 0x7fffffff
+def locks():                                                                  # after how many seconds iOS locks by itself
+    try: return plistlib.load(open(D + '/data/var/mobile/Library/UserConfigurationProfiles/EffectiveUserSettings.plist', 'rb'))['restrictedValue']['maxInactivity']['value']
+    except (OSError, KeyError, ValueError): return 60
+def autolock(seconds):
+    """iOS takes this one only from a program with the right to set it: ours runs beside SpringBoard for a moment, each time under a new name, since iOS remembers the rights of a path."""
+    env = {}
+    for p in matching('^iosrun .*/SpringBoard$', D):
+        try:
+            env = dict(x.split('=', 1) for x in open(f'/proc/{p}/environ').read().split('\0') if '=' in x); break
+        except OSError: pass
+    if 'IOSRUN_JOIN' not in env: return False
+    n = f'autolock-{time.time_ns()}'; t = f'{D}/data/var/{n}'; shutil.copyfile(R + '/tools/autolock/autolock', t); os.chmod(t, 0o755)
+    try: return not subprocess.run(['nsenter', '-t', str(p), '-U', '-n', '-p', '--preserve-credentials', 'timeout', '-s', 'KILL', '20', R + '/build/iosrun', '/var/' + n, str(seconds)], cwd=R, capture_output=True,
+        env={**os.environ, 'IOSRUN_DEVICE': D, 'IOSRUN_SYSTEM': S, 'IOSRUN_AS': 'SpringBoard', **{k: v for k, v in env.items() if k in ('IOSRUN_JOIN', 'IOSRUN_NET')}}).returncode
+    finally: os.unlink(t)
+def awake():
+    """A phone to try apps with does not lock by itself. Said once to each phone: after that it is the user's to change."""
+    f = D + '/device.json'; j = json.load(open(f))
+    if j.get('awake'): return
+    for i in range(5):
+        if locks() == NEVER or autolock(NEVER): j['awake'] = True; open(f + '.new', 'w').write(json.dumps(j, indent=1)); return os.replace(f + '.new', f)
+        time.sleep(1)
+def settings():
+    get = lambda d: {k: v.get('value') for k, v in ask('settings.get', domain=d)['values'].items()}; a = get(ACCESS); t = str(get(TEXT).get('UIPreferredContentSizeCategoryName', '')).removeprefix('UICTContentSizeCategory')
+    return {'appearance': 'dark' if get(STYLE).get('UserInterfaceStyleMode') == 2 else 'light', 'text-size': SIZES.index(t) + 1 if t in SIZES else 4, **{n: bool(a.get(k)) for n, (k, _) in SWITCHES.items()}, 'auto-lock': locks() != NEVER}
+def change(name, value):
+    put = lambda d, k, v, t: ask('settings.set', domain=d, key=k, value=v, type=t)
+    if name == 'appearance' and value in ('light', 'dark'): put(STYLE, 'UserInterfaceStyleMode', 2 if value == 'dark' else 1, 'int')
+    elif name == 'text-size' and value.isdigit() and 1 <= int(value) <= 12: put(TEXT, 'UIPreferredContentSizeCategoryName', 'UICTContentSizeCategory' + SIZES[int(value) - 1], 'string'); ask('notify.post', name='ApplePreferredContentSizeCategoryChangedNotification')
+    elif name in SWITCHES and value in ('on', 'off'): k, n = SWITCHES[name]; put(ACCESS, k, value == 'on', 'bool'); ask('notify.post', name='com.apple.accessibility.cache.' + n)
+    elif name == 'auto-lock' and (value in ('on', 'off') or value.isdigit() and int(value) >= 30): autolock({'on': 60, 'off': NEVER}.get(value) or int(value)) or die('iOS did not take it')
+    else: die(f'{name} {value}? (ios help)')
+def spot(x, y):                                                                # from the upright picture to the display
+    x, y = float(x), float(y); return [str(v) for v in {0: (x, y), 90: (y, 1 - x), 180: (1 - x, 1 - y), 270: (1 - y, x)}[lies()]]
+def ready(wait=60):
+    if not runs(): die('the phone is not running (ios start)')
+    try:                                                                        # up for a while: that it answers at all is enough. The question below is most of a second of the phone's work
+        if time.time() - os.path.getmtime(D + '/boot') > 120: c = Phone(3); c.request('GET', '/'); c.getresponse().read(); return
+    except (OSError, http.client.HTTPException): pass
+    t, end = 5, time.monotonic() + wait * 7                                          # iOS goes on with a question that nobody waits for any more, and many of them stop it: so each one gets more time than the last
+    while time.monotonic() < end:
+        was = time.monotonic()
+        try: return ask('apps.foreground', t)
+        except ConnectionError:
+            if not runs(): die('the phone has stopped')
+            if time.monotonic() - was >= t: t = min(t * 2, 60)
+            time.sleep(.5)
+    die('the phone runs but does not answer')
+def apps(): return ask('apps.list')['apps']                                    # 0.6 s of the phone's work: what is on its disk and in /proc is read here instead
+def running():
+    r = {}
+    for p in os.listdir('/proc'):
+        if p.isdigit():
+            try: c = open(f'/proc/{p}/cmdline', 'rb').read().split(b'\0')
+            except OSError: continue
+            if c[0] == b'iosrun' and len(c) > 1 and environ(p).get('IOSRUN_DEVICE') == D: r.setdefault(re.sub('^/private', '', c[1].decode(errors='replace')), int(p))
+    return r
+def icon(d, i):                                                               # the largest of an app's own pictures
+    a = i.get('CFBundleIcons') or i.get('CFBundleIcons~ipad') or {}; f = (a.get('CFBundlePrimaryIcon') or {}).get('CFBundleIconFiles') or i.get('CFBundleIconFiles') or []; f = [f] if isinstance(f, str) else f
+    m = [y for x in f for y in glob.glob(f"{glob.escape(d)}/{glob.escape(x.removesuffix('.png'))}*.png")]; return max(m, key=os.path.getsize) if m else ''
+def projects():                                                               # where each app that `ios run` installed came from
+    try: return json.load(open(D + '/projects.json'))
+    except (OSError, ValueError): return {}
+def remember(bid, what):
+    p = {**projects(), bid: os.path.realpath(what)}; open(D + '/projects.json.new', 'w').write(json.dumps(p, indent=1)); os.replace(D + '/projects.json.new', D + '/projects.json')
+def installed():
+    """The apps in the phone's app folder, with this computer's process number if they run."""
+    r = []; now = running(); d = D + '/data/var/containers/Bundle/Application'
+    for u in os.listdir(d):
+        for n in os.listdir(f'{d}/{u}') if os.path.isdir(f'{d}/{u}') else []:
+            try: i = plistlib.load(open(f'{d}/{u}/{n}/Info.plist', 'rb'))
+            except (OSError, plistlib.InvalidFileException): continue
+            b = f'/var/containers/Bundle/Application/{u}/{n}'; x = i.get('CFBundleExecutable', ''); r.append({'icon': icon(f'{d}/{u}/{n}', i), 'name': i.get('CFBundleDisplayName') or i.get('CFBundleName') or n[:-4], 'bundle_id': i.get('CFBundleIdentifier', ''), 'version': i.get('CFBundleShortVersionString', ''), 'bundle_path': b, 'host': now.get(f'{b}/{x}')})
+    return r
+def png(b):                                                                    # of a P6 picture
+    _, size, _, px = b.split(b'\n', 3); w, h = map(int, size.split()); part = lambda k, d: struct.pack('>I', len(d)) + k + d + struct.pack('>I', zlib.crc32(k + d))
+    return b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + part(b'IDAT', zlib.compress(b''.join(b'\0' + px[y * w * 3:(y + 1) * w * 3] for y in range(h)), 3)) + part(b'IEND', b'')
+def upright(b, a=90):                                                          # a picture that lies on its side, turned to the right by as much
+    if not a: return b
+    b = upright(b, a - 90)
+    _, size, _, px = b.split(b'\n', 3); w, h = map(int, size.split()); o = bytearray(len(px))
+    for y in range(w):
+        for c in range(3): o[y * h * 3 + c:(y + 1) * h * 3:3] = px[y * 3 + c::w * 3][::-1]
+    return b'P6\n%d %d\n255\n' % (h, w) + o
+def own(n):
+    """Apple's app with this identifier or folder name, from the system's disk: the phone needs most of a second to list its apps."""
+    d = S + '/sys/Applications'; r = []
+    for x in sorted(os.listdir(d), key=lambda x: x[:-4].lower() not in n.lower()) if os.path.isdir(d) else []:
+        try: i = plistlib.load(open(f'{d}/{x}/Info.plist', 'rb'))
+        except (OSError, plistlib.InvalidFileException): continue
+        if n in (i.get('CFBundleIdentifier'), x[:-4]): r.append({'name': i.get('CFBundleDisplayName') or x[:-4], 'bundle_id': i.get('CFBundleIdentifier', ''), 'bundle_path': '/Applications/' + x}); break
+    return r
+def app(n):
+    find = lambda a: [x for x in a if x['bundle_id'] == n] or [x for x in a if n.lower() in (x['name'].lower(), os.path.basename(x['bundle_path'])[:-4].lower())]
+    m = find(installed()) or find(own(n)) or find(apps())
+    if not m: die(f'no app called {n}')
+    def hidden(x):                                                             # iOS has two apps called Settings, five called Wallet: all but one are parts of others, without an icon
+        try: return 'hidden' in plistlib.load(open(host(x['bundle_path']) + '/Info.plist', 'rb')).get('SBAppTags', [])
+        except (OSError, plistlib.InvalidFileException): return False
+    return min(m, key=hidden) if len(m) > 1 else m[0]
+def host(p):                                                                   # the phone's disks are folders here: data, and the system's for what is not there
+    p = re.sub('^/private', '', p); d = D + '/data' + p; return d if os.path.exists(d) or not os.path.exists(S + '/sys' + p) else S + '/sys' + p
+def program(a): return plistlib.load(open(host(a['bundle_path']) + '/Info.plist', 'rb'))['CFBundleExecutable']
+def close(bid):
+    """As Xcode's Stop does: at once. (Asked politely, an app that iOS has paused ends only when it goes on.)"""
+    for i in range(50):
+        h = next((x['host'] for x in installed() if x['bundle_id'] == bid), None)
+        if h is None: return
+        if not i: end(h)
+        time.sleep(.05)
+    die(bid + ' does not end')
+def inside(p): return int(re.search(r'NSpid:.*\s(\d+)\n', open(f'/proc/{p}/status').read())[1])      # the process number the phone uses
+def follow(names): subprocess.run([VIEW, 'logs', names])
+
+# ---- crashes: functions and source lines ------------------------------------------------------------------------------------
+def named(block, binary, dsym):
+    """The report's stack: Apple's libraries from the system's symbols, the app from its own (dSYM if there is one, else its symbol table)."""
+    out = []; pcs = re.findall(r'(?:#(\d+) pc|pc) (0x[0-9a-f]+)', block); sysname = {}
+    apple = [p for _, p in pcs if 0x180000000 <= int(p, 16) < 0x300000000]
+    if apple: sysname = dict(l.split(' ', 1) for l in subprocess.run([sys.executable, '-I', R + '/dscsym.py', *apple], capture_output=True, text=True).stdout.splitlines() if ' ' in l)
+    want = dsym or binary; own = {}
+    for m in re.finditer(r'in (/\S.*) at (0x[0-9a-f]+)', block):
+        if os.path.basename(m[1]) == os.path.basename(binary): own[m[2]] = None
+    if own:
+        first = int(re.search(r'\n   in (/\S.*) at (0x[0-9a-f]+)', '\n' + block)[2], 16) if re.search(r'\n   in /', '\n' + block) else None
+        q = [hex(0x100000000 + int(o, 16) - (0 if int(o, 16) == first else 4)) for o in own]
+        r = subprocess.run(['llvm-symbolizer', '--obj=' + want, '--no-inlines', '--output-style=JSON', *q], capture_output=True, text=True).stdout
+        for o, l in zip(own, json.loads(r or '[]')): y = (l.get('Symbol') or [{}])[0]; own[o] = (y.get('FunctionName') or '?', y.get('FileName', ''), y.get('Line', 0))
+        d = subprocess.run(['swift', 'demangle', '--simplified', '--compact'], input='\n'.join((v or '?')[0] for v in own.values()), capture_output=True, text=True).stdout.splitlines() if shutil.which('swift') else []
+        if len(d) == len(own): own = {o: (n, *v[1:]) for (o, v), n in zip(own.items(), d)}
+    def say(pc, rest):
+        m = re.search(r'in (/\S.*) at (0x[0-9a-f]+)', rest)
+        if m and own.get(m[2]): n, f, l = own[m[2]]; return f'\033[1m{n}\033[0m' + (f'  {os.path.relpath(f) if f.startswith(os.getcwd()) else os.path.basename(f)}:{l}' if l else '')
+        return f'{os.path.basename(m[1])} + {m[2]}' if m else sysname.get(pc, pc).replace('`', '  ')
+    lines = block.splitlines(); k = 0
+    for i, l in enumerate(lines):
+        if m := re.match(r'-- (.*?): tid \d+ pc (0x[0-9a-f]+)', l): out.append(f'  {k:2}  ' + say(m[2], lines[i + 1] if i + 1 < len(lines) and lines[i + 1].startswith('   in ') else '')); k += 1
+        elif m := re.match(r'   x\d says: (.*)', l): out.insert(0, '      ' + m[1]) if len(m[1]) > 3 and m[1].isprintable() else None
+        elif m := re.match(r'   #\d+ pc (0x[0-9a-f]+)(.*)', l): out.append(f'  {k:2}  ' + say(m[1], m[2])); k += 1
+    # Apple's own functions mostly have no names here: what says nothing, or is only the nearest name far away, becomes one line of libraries
+    r = []; libs = []; first = last = 0
+    def flush():
+        if libs: r.append(f'  {first:2}' + (f'-{last}' if last > first else '') + '  \033[2m' + ', '.join(dict.fromkeys(libs)) + '\033[0m'); libs.clear()
+    for l in out:
+        m = re.match(r'  +(\d+)  (\S+)  (.+)\+0x([0-9a-f]+)$', l)
+        if m and (m[3] == '<redacted>' or int(m[4], 16) > 0x1000 or m[3] == '_swift_coroFrameAlloc'): first = first if libs else int(m[1]); last = int(m[1]); libs.append(m[2]); continue
+        if re.match(r'  +\d+  (None|0x[0-9a-f]+)$', l): continue
+        flush(); r.append(f'  {int(m[1]):2}  {m[2]}  {m[3]}' if m else l)
+    flush(); t = '\n'.join(r); names = sorted(set(re.findall(r'_\$s\w+', t)), key=len, reverse=True)
+    if names and shutil.which('swift'):
+        for n, d in zip(names, subprocess.run(['swift', 'demangle', '--simplified', '--compact'], input='\n'.join(names), capture_output=True, text=True).stdout.splitlines()): t = t.replace(n, d)
+    return t
+LEVEL = {'0': '', '1': 'info ', '2': 'debug ', '16': '\033[33merror\033[0m ', '17': '\033[31mfault\033[0m '}
+def tail(at, name, pid=None, binary=None, dsym=None):
+    """Prints what the program says from offset `at` of the log on; returns when it ends."""
+    f = open(LOG, 'rb'); f.seek(at); buf = b''; crash = None; gone = 0; end = None
+    def path(): return bool(matching(f'^iosrun .*/{re.escape(name)}$', D))
+    def done():
+        if crash: print('\n\033[31m' + name + ' crashed\033[0m\n' + named('\n'.join(crash), binary, dsym) if binary else '\n'.join(crash))
+    while True:
+        new = f.read(); buf += new; *ls, buf = buf.split(b'\n')
+        for l in ls:
+            l = l.decode(errors='replace')
+            if 'VPSignInFix installed' in l or '] camfix: ' in l: continue                                # vphoned's own
+            if m := re.match(r'\{(\d+) (.*?)\} (.*)', l):
+                end = None
+                if m[2] == name and (not pid or int(m[1]) == pid):
+                    x = re.match(r'\[(\d+)\] (.*)', m[3]); print((LEVEL.get(x[1], '') + x[2]) if x else m[3], flush=True); end = 'text'
+                continue
+            if re.match(r'-- (?!where|waits).*: tid .* of ' + re.escape(name) + r' \d+$', l): crash = [l]; end = 'crash'; continue
+            if end == 'crash' and l.startswith('   '): crash.append(l); continue
+            if end == 'crash' and not re.match(r'iosrun: |-- ', l): continue                    # the end of a text with several lines
+            if end == 'text' and l and not re.match(r'iosrun: |-- |\[|  ', l): print(l, flush=True); continue        # a message of several lines
+            end = None
+        if not new:
+            if pid and not path(): gone += 1
+            if gone > 3: done(); print(f'{name} ended' if not crash else '', flush=True); return bool(crash)
+            time.sleep(.1)
+
+# ---- the debugger -----------------------------------------------------------------------------------------------------------
+def lldb():
+    """swiftly's lldb (it knows Swift), with the Python it was built for if this computer has moved on."""
+    w = shutil.which('swift'); e = dict(os.environ); p = shutil.which('lldb')
+    if w and 'swiftly' in os.path.realpath(w) + w: p = os.path.join(subprocess.run(['swiftly', 'use', '-p'], capture_output=True, text=True).stdout.strip().splitlines()[-1], 'usr/bin/lldb')
+    if not p or not os.path.exists(p): die('lldb is missing (it comes with Swift: swift.org/install)')
+    m = re.search(r'libpython(3\.\d+)\S* => not found', subprocess.run(['ldd', p], capture_output=True, text=True).stdout)
+    if m:
+        f = [y for b in ('~/.local/share/mise/installs/python', '~/.local/share/uv/python', '~/vphone-testkit/mise/installs/python') for y in glob.glob(os.path.expanduser(b) + f'/*/lib/libpython{m[1]}.so*')]; d = f and os.path.dirname(os.path.dirname(f[0]))
+        if not d: die(f'lldb needs Python {m[1]}: uv python install {m[1]}')
+        e.update(LD_LIBRARY_PATH=d + '/lib', PYTHONHOME=d)
+    # On Linux it would take Linux's own Foundation headers for the iPhone's: so it runs from a folder of links in which the iPhone SDK's Swift files stand
+    # where it looks. lldb and its library are copies (they find the rest from where they really are).
+    t = os.path.dirname(os.path.dirname(p)); o = CACHE + '/lldb'; b = os.path.realpath(os.path.expanduser('~/.swiftpm/swift-sdks/darwin.artifactbundle')) + '/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift'; mark = f'{t} {b}'
+    if not os.path.isdir(b): return p, e
+    if not os.path.exists(o + '/made') or open(o + '/made').read() != mark:
+        shutil.rmtree(o, ignore_errors=True); os.makedirs(o + '/usr/bin'); os.makedirs(o + '/usr/lib/swift')
+        cp = lambda a, z: subprocess.run(['cp', '-L', '--reflink=auto', a, z], check=True)
+        for n in ('lldb', 'lldb-server', 'lldb-argdumper', 'swift-plugin-server'): os.path.exists(f'{t}/bin/{n}') and cp(f'{t}/bin/{n}', f'{o}/usr/bin/{n}')
+        for n in os.listdir(t + '/lib'):
+            if n.startswith('liblldb'):
+                if n == 'liblldb.so': cp(f'{t}/lib/{n}', f'{o}/usr/lib/{n}')
+                else: os.symlink('liblldb.so', f'{o}/usr/lib/{n}')
+            elif n != 'swift': os.symlink(f'{t}/lib/{n}', f'{o}/usr/lib/{n}')
+        for n in os.listdir(b):
+            if n != 'host': os.symlink(f'{b}/{n}', f'{o}/usr/lib/swift/{n}')
+        for n in ('linux', 'host', 'shims'):
+            if os.path.exists(f'{t}/lib/swift/{n}') and not os.path.lexists(f'{o}/usr/lib/swift/{n}'): os.symlink(f'{t}/lib/swift/{n}', f'{o}/usr/lib/swift/{n}')
+        for n in ('share', 'libexec', 'local'): os.path.exists(f'{t}/{n}') and os.symlink(f'{t}/{n}', f'{o}/usr/{n}')
+        open(o + '/made', 'w').write(mark)
+    return o + '/usr/bin/lldb', e
+def sdk(what):
+    """Where Swift's own debugger finds the iPhone's modules, for `p` and `po`: the SDK that xtool installed."""
+    b = os.path.realpath(os.path.expanduser('~/.swiftpm/swift-sdks/darwin.artifactbundle')); t = json.load(open(b + '/swift-sdk.json'))['targetTriples'].get('arm64-apple-ios', {}) if os.path.exists(b + '/swift-sdk.json') else {}
+    if not t: return []
+    k = f"{b}/{t['sdkRootPath']}"; res = f"{b}/{t['swiftResourcesPath']}"; own = os.path.join(os.path.realpath(what), '.build/debug'); mods = [x for x in glob.glob(res + '/iphoneos/prebuilt-modules/*') if os.path.isdir(x + '/Swift.swiftmodule')] + [k + '/usr/lib/swift', res + '/iphoneos'] + ([own] if os.path.isdir(own) else [])
+    return ['settings set target.experimental.swift-allow-explicit-modules false', f'settings set symbols.clang-modules-cache-path "{CACHE}/lldb-modules"', f'settings set target.sdk-path "{k}"', 'settings set target.swift-module-search-paths ' + ' '.join(f'"{x}"' for x in mods), f'settings set target.swift-framework-search-paths "{k}/System/Library/Frameworks"']
+def keep_symbols(bid, dsym):                                                     # for a debugger that joins later
+    if dsym: d = f'{CACHE}/symbols/{bid}'; os.makedirs(d, exist_ok=True); shutil.copy2(dsym, d)
+def made_in(what):
+    """Where a project is built: an Xcode project in the package made of it"""
+    if not os.path.isdir(what) or what.rstrip('/').endswith('.app') or os.path.exists(what + '/xtool.yml'): return what
+    import xcode; q = xcode.find(what); return os.path.dirname(q) + '/xtool/xcode' if q else what
+def converse(name, sock, local, dsym, what, more):
+    what = made_in(what); exe, env = lldb(); c = [exe, '-Q']
+    for x in ('settings set target.preload-symbols false', 'settings set symbols.enable-external-lookup false', *sdk(what), f'target create "{local}"' if local else '', f'target symbols add "{dsym}"' if dsym else '', f'process connect unix-connect://{sock}'): c += ['-o', x] if x else []
+    signal.signal(signal.SIGINT, signal.SIG_IGN); return subprocess.run(c + more, env=env, preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL)).returncode
+def debug(what, more, release):
+    ready(); lldb(); ipa, dsym, bid, name, tmp = package(what, release, True); sock = D + '/debug.sock'
+    try:
+        install(ipa, bid); keep_symbols(bid, dsym); remember(bid, what); os.path.exists(sock) and os.unlink(sock); subprocess.run([VIEW, 'debug', name, sock], check=True)
+        t = threading.Thread(target=lambda: launch(quiet=True, bundle_id=bid), daemon=True); t.start()
+        for i in range(600):
+            if os.path.exists(sock): break
+            time.sleep(.05)
+        else: die(f'{name} did not start')
+        return converse(name, sock, tmp + '/app/' + name if tmp else None, dsym, what, more)
+    finally: tmp and shutil.rmtree(tmp, ignore_errors=True)
+def join(p): os.kill(p, signal.SIGRTMIN + 10)                                     # it lets a debugger in (src/debug.cpp)
+def attach(what, more):
+    ready(); sock = D + '/debug.sock'; project = os.path.isdir(what)
+    if project: what = made_in(what); f = glob.glob(what + ('' if what.rstrip('/').endswith('.app') else '/xtool/*.app') + '/Info.plist'); a = app(plistlib.load(open(max(f, key=os.path.getmtime), 'rb'))['CFBundleIdentifier']) if f else die(f'{what} was not built yet')
+    else: a = app(what)
+    bid = a['bundle_id']; name = program(a); p = running().get(re.sub('^/private', '', a['bundle_path']) + '/' + name) or die(f'{name} does not run (ios debug without --attach starts it)')
+    launch(quiet=True, bundle_id=bid); os.path.exists(sock) and os.unlink(sock); subprocess.run([VIEW, 'debug', '', sock], check=True)      # to the front: iOS stops an app that is not
+    for i in range(200):
+        try: join(p)
+        except ProcessLookupError: die(f'{name} has ended')
+        time.sleep(.05)
+        if os.path.exists(sock): break
+    else: die(f'{name} does not answer')
+    b = host(a['bundle_path']) + '/' + name; m = open(b, 'rb').read(); d = f'{CACHE}/symbols/{bid}'
+    if m[8] == 12: os.makedirs(d, exist_ok=True); b = f'{d}/{name}.arm64e'; open(b, 'wb').write(m[:8] + b'\2' + m[9:])                 # Apple's own: a processor kind that lldb does not know, shown as the one before it
+    return converse(name, sock, b, f'{d}/{name}' if os.path.exists(f'{d}/{name}') else None, what, more)
+def window(args):                                                                # the same command in a terminal of its own, which stays when it failed
+    cmd = ['sh', '-c', '"$@" || { echo; echo "Press Enter to close."; read -r _; }', 'ios', os.path.realpath(__file__), '-d', os.path.basename(D), *args]
+    for t, e in (('xdg-terminal-exec', []), (os.environ.get('TERMINAL') or '-', ['-e']), ('ghostty', ['-e']), ('alacritty', ['-e']), ('kitty', []), ('foot', []), ('konsole', ['-e']), ('gnome-terminal', ['--']), ('xterm', ['-e'])):
+        if shutil.which(t): subprocess.Popen([t, *e, *cmd], start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); return print('the debugger opens in a terminal window')
+    die('no terminal found: set TERMINAL')
+
+# ---- commands ---------------------------------------------------------------------------------------------------------------
+def clock():
+    """The phone keeps this computer's time zone."""
+    z = os.path.realpath('/etc/localtime').partition('/zoneinfo/')[2].removeprefix('posix/'); t = D + '/data/var/db/timezone'; to = '/var/db/timezone/zoneinfo/' + z
+    try:
+        own = D + '/data' + os.readlink(t + '/tz_latest') + '/zoneinfo/' if os.path.islink(t + '/tz_latest') else S + '/sys/usr/share/zoneinfo.default/'   # Apple sends newer rules once a phone is online
+        if not z or os.path.islink(t + '/localtime') and os.readlink(t + '/localtime') == to or not os.path.exists(own + z): return
+        os.chmod(t, 0o755); os.symlink(to, t + '/localtime.new'); os.replace(t + '/localtime.new', t + '/localtime')
+    except OSError as e: print(f'ios: the time zone stays as it was ({e})', file=sys.stderr)
+def current():
+    """The translated system code fits one build of the program: after an update it is made again."""
+    f = S + '/aot/made-by'; now = hashlib.sha256(open(R + '/build/iosrun', 'rb').read()).hexdigest()
+    if not os.path.exists(S + '/aot/list') or os.path.exists(f) and open(f).read().strip() == now and os.path.exists(S + '/aot/system.a64'): return
+    if any(y['on'] and system(y) == S for y in devices()): return                                   # another phone uses the one there is
+    print('Getting iOS ready for this version of the program', flush=True)
+    if subprocess.run([R + '/aot.sh'], stdout=subprocess.DEVNULL).returncode or not os.path.exists(S + '/aot/system.a64'): print('ios: that failed: the phone will be slow', file=sys.stderr)
+def engine(): subprocess.Popen(['setsid', './l.sh', '864000'], cwd=R, stdin=subprocess.DEVNULL, stdout=open(D + '/start.log', 'wb'), stderr=subprocess.STDOUT)
+def show(): subprocess.Popen(['setsid', APP, '--phone', os.path.basename(D)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+def apps_window(): os.execv(APP, [APP])
+def screen(): return os.getenv('WAYLAND_DISPLAY') or os.getenv('DISPLAY')
+def end(p): os.kill(p, signal.SIGKILL)
+def renew():
+    """Once for each phone: what iOS keeps of its icons and of the model's answers is made again. An older version of this program let it keep icons without their symbols, and an iPad the scale of an iPhone."""
+    f = D + '/device.json'; j = json.load(open(f))
+    if j.get('caches') == 1: return
+    g = D + '/data/var/containers/Shared/SystemGroup/systemgroup.com.apple.'
+    for x in glob.glob(g + 'lsd.iconscache/Library/Caches/com.apple.IconsCache/*'): shutil.rmtree(x, ignore_errors=True)
+    for x in glob.glob(g + 'mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist'): os.unlink(x)
+    j['caches'] = 1; open(f + '.new', 'w').write(json.dumps(j, indent=1)); os.replace(f + '.new', f)
+def kept(l):
+    from slim import CATEGORIES; l = [x for x in l.split(',') if x]; x = [x for x in l if x not in CATEGORIES]
+    return die(f"there is no {', '.join(x)} to keep: {', '.join(CATEGORIES)}") if x else l
+def slimmer(word, keep):
+    """`slim` in device.json: the categories of services that stay, or nothing for a device with everything."""
+    from slim import CATEGORIES; f = D + '/device.json'; j = json.load(open(f))
+    if word not in (None, 'on', 'off'): die('ios slim [on | off] [--keep search,photos]')
+    if word is None and keep is not None: die('--keep goes with ios slim on')
+    if word:
+        j.pop('slim', None)
+        if word == 'on': j['slim'] = kept(keep or '')
+        open(f + '.new', 'w').write(json.dumps(j, indent=1)); os.replace(f + '.new', f)
+    now = j.get('slim'); print('off' if now is None else 'on' + (', with ' + ', '.join(now) if now else ''))
+    if word is None:
+        for k, (n, d, l) in CATEGORIES.items(): print(f"  {k:13} {'off' if now is not None and k not in now else 'on':4} {n}. Without it: {d}")
+    elif runs(): print('from the next start of the device on')
+def speaker():
+    """The phone's sound driver (firmware/sound) belongs in its system: put there when it is missing or from an older version. Without it the phone is silent, and videos with sound do not play."""
+    to = S + '/sys/Library/Audio/Plug-Ins/HAL/vPhoneSound.driver'
+    for n in ('Info.plist', 'vPhoneSound'):
+        try:
+            b = open(f'{R}/firmware/sound/{n}', 'rb').read()
+            if os.path.exists(f'{to}/{n}') and open(f'{to}/{n}', 'rb').read() == b: continue
+            os.makedirs(to, exist_ok=True); t = f'{to}/.{n}.{os.getpid()}'; open(t, 'wb').write(b); os.chmod(t, 0o755); os.replace(t, f'{to}/{n}')
+        except OSError as e: print(f'the phone may be silent: {e}', file=sys.stderr); os.path.exists(f'{to}/.{n}.{os.getpid()}') and os.unlink(f'{to}/.{n}.{os.getpid()}')      # another phone with this system runs, and holds the file
+    # iOS knows the newest models' speakers by a number, which their tuning's folder has in its name. Only, on a virtual device, as this one says it is, it takes those for a plain "virtual iPad" without a tuning, and gives up. This says the number
+    n = next((int(m[1]) for m in map(re.compile(r'AID(\d+)$').match, os.listdir(S + '/sys/Library/Audio/Tunings') if os.path.isdir(S + '/sys/Library/Audio/Tunings') else []) if m), 0); p = D + '/data/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist'
+    if any(a <= n < b for a, b in ((2025, 3000), (4013, 5000), (8010, 8011), (8021, 9000), (10012, 10013), (12002, 12004))) and os.path.isdir(os.path.dirname(p)):
+        d = plistlib.load(open(p, 'rb')) if os.path.exists(p) else {}
+        if d.get('ProductIDOverride') != n: d['ProductIDOverride'] = n; plistlib.dump(d, open(p, 'wb'), fmt=plistlib.FMT_BINARY)
+def shaders():
+    """Our shader compiler in the system, which came with its setup: the one of this version of the program, if no other phone uses it."""
+    n = 'libAppleParavirtCompilerPluginIOGPUFamily.dylib'; f = f'{S}/sys/System/Library/Extensions/AppleParavirtGPUMetalIOGPUFamily.bundle/{n}'
+    try:
+        b = open(f'{R}/firmware/shaders/{n}', 'rb').read()
+        if open(f, 'rb').read() == b or any(y['on'] and system(y) == S for y in devices()): return
+        open(f + '.new', 'wb').write(b); os.chmod(f + '.new', 0o755); os.replace(f + '.new', f)
+    except OSError: pass                                                        # the one there goes on working
+def begin():
+    if not runs():
+        speaker(); clock(); shaders(); current(); renew(); upright_again(); no_dictation(); no_radio()
+        import slim as services; services.write(D, json.load(open(D + '/device.json')).get('slim'))
+        if os.path.exists(D + '/fold'): os.unlink(D + '/fold')
+        engine(); t = time.monotonic()
+        while not runs():
+            if time.monotonic() - t > 60: die('it did not start: ' + open(D + '/start.log').read()[-300:])
+            time.sleep(.2)
+def refold():
+    """A phone that was unfolded when it stopped starts with a black screen, until it is folded and unfolded again."""
+    def black():
+        t = tempfile.mktemp(suffix='.ppm'); subprocess.run([VIEW, t], capture_output=True)
+        try: b = open(t, 'rb').read()[64::997]; return sum(x > 40 for x in b) < len(b) / 25     # or only the Apple logo
+        finally: os.path.exists(t) and os.unlink(t)
+    try: n = fold()
+    except ConnectionError: n = 180
+    if n < 10: return
+    for i in range(8):                                                         # both its helper and iOS may be too young for it
+        try:
+            fold('closed'); time.sleep(.5); fold('open'); time.sleep(1.5)
+            if not black(): return
+        except ConnectionError: pass
+        time.sleep(1.5)
+def start(window=True):
+    begin()
+    if window and screen():
+        if not os.path.exists(APP) and subprocess.run([R + '/app/build.sh']).returncode: die('the app could not be built')
+        show()
+    ready(); awake(); folds() and refold(); print('the phone is ready')
+def stop():
+    for p in boot(D):
+        try: end(p)
+        except ProcessLookupError: pass
+def calm(least, most):
+    """Waits until the phone has done what it had to: it uses less than a third of a processor for ten seconds."""
+    group = '/sys/fs/cgroup' + open(f'/proc/{boot(D)[0]}/cgroup').read().strip().split('::')[1] + '/cpu.stat'; used = lambda: int(open(group).read().split()[1]) / 1e6; t = time.monotonic(); quiet = 0; u = used()
+    while time.monotonic() - t < most:
+        time.sleep(2); v = used(); quiet = quiet + 1 if v - u < .7 else 0; u = v
+        if time.monotonic() - t > least and quiet >= 5: return
+def translate(notes): subprocess.run([R + '/aot.sh', notes], stdout=subprocess.DEVNULL)
+def setup(what):
+    """An iOS version, and the clean phone that new ones are copies of: one that was started twice, so that a new phone starts in seconds."""
+    f = DATA + '/setup.json'; os.makedirs(DATA, exist_ok=True); os.environ['VPHONE_SETUP'] = f; sys.path.insert(0, R + '/firmware'); from status import read, running, tell
+    if running(f): die(f"a setup runs already: {read(f).get('model')}")
+    if os.path.exists(f): os.unlink(f)                                          # of one that was cut off
+    tell('Asking Apple for the files', pid=os.getpid(), model=what[0], ios=what[1])
+    try: made(what, tell)
+    finally: os.path.exists(f) and os.unlink(f)
+def made(what, tell):
+    global D, LOG, S
+    def say(s): print(s, flush=True); tell(s)
+    if subprocess.run([sys.executable, R + '/firmware/setup.py', *what], env={**os.environ, 'VPHONE_LAUNCHER_DATA': DATA}).returncode: sys.exit(1)
+    for f in glob.glob(DATA + '/systems/*/new.part'):
+        if any(y['on'] for y in devices()): die('a phone runs: stop it, then `ios setup` again finishes the clean phone')
+        D = f; LOG = D + '/run.log'; S = os.path.dirname(f); os.environ.update(IOSRUN_DEVICE=D, IOSRUN_SYSTEM=S, IOSRUN_NAME=json.load(open(D + '/device.json'))['name']); say(f"Starting {os_of(json.load(open(D + '/device.json'))['model'])} for the first time, which takes some minutes")
+        notes = None if os.path.exists(S + '/aot/list') and os.path.getsize(S + '/aot/list') else S + '/aot/notes'
+        for n, least, most in ((1, 60, 420), (2, 30, 120)):
+            if notes and n == 1: shutil.rmtree(notes, ignore_errors=True); os.makedirs(notes); os.environ['IOSRUN_TRAIN'] = notes      # which code of this iOS programs use
+            try: begin(); ready(900); awake(); settle(least, most); notes and n == 1 and time.sleep(32)
+            finally: stop(); time.sleep(2); os.environ.pop('IOSRUN_TRAIN', None)
+            if notes and n == 1: say('Translating what this system uses, once'); translate(notes); shutil.rmtree(notes, ignore_errors=True)
+        for x in os.listdir(D):
+            if x not in ('data', 'device.json'): os.unlink(f'{D}/{x}')
+        settled(f, S + '/new')
+    print('Ready: ios create NAME --model MODEL makes a phone')
+def swiftdata():
+    """The helper for the macros of SwiftData (@Model ...), which xtool's iPhone SDK does not hold yet, and of Foundation (#Predicate), where Swift for Linux writes code for Linux: fetched once from its makers. '' if the SDK has it, or without internet."""
+    sdk = os.path.expanduser('~/.config/swiftpm/swift-sdks/darwin.artifactbundle/OpenAppleMacrosPlugins')
+    if os.path.exists(sdk + '/libSwiftDataMacros.so'): return ''
+    to = DATA + '/macros-1.5.0'; exe = to + '/OpenAppleMacrosServer'
+    if not os.path.exists(exe):
+        import io, tarfile, urllib.request
+        print("Fetching the helper for SwiftData's macros, once", flush=True)
+        try: b = urllib.request.urlopen('https://github.com/xtool-org/OpenAppleMacros/releases/download/v1.5.0/OpenAppleMacrosServer-x86_64.tar.gz', timeout=30).read()
+        except OSError as e: print(f'It could not be fetched ({e}): a project with SwiftData will not build', flush=True); return ''
+        if hashlib.sha256(b).hexdigest() != '7df29da96778330189ff7ac984269db98f094b0d2d1741ab60a0af2da0f679f5': print('What came is not the expected file, so it is not used: a project with SwiftData will not build', flush=True); return ''
+        os.makedirs(to, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(b)) as t, open(exe + '.new', 'wb') as f: shutil.copyfileobj(t.extractfile(next(x for x in t if os.path.basename(x.name) == 'OpenAppleMacrosServer')), f)
+        os.chmod(exe + '.new', 0o755); os.replace(exe + '.new', exe)
+    return exe
+def build(p, release):
+    """The .app of a project folder."""
+    shutil.which('xtool') or die('a project folder is built by xtool, which is not installed')
+    # From Swift 6.4 on xtool builds in Swift's new way. That wants Apple's actool for a package with an image catalog, and leaves out a widget's code, for nothing names it. A "swift" before the real one
+    # says that it is 6.3, so that xtool takes its older way, which is also the one on Windows. xtool forbids Swift to choose versions of packages from the internet, but does not hand on the list of those chosen before: done here too.
+    real = shutil.which('swift') or die('Swift is not installed'); os.makedirs(CACHE, exist_ok=True); env = dict(os.environ); q = shlex.quote(os.path.abspath(p) + '/Package.resolved')
+    exe = swiftdata(); more = f'set -- "$@" -Xswiftc -load-plugin-executable -Xswiftc {shlex.quote(exe + "#FoundationMacros,SwiftDataMacros")}; ' if exe else ''
+    with tempfile.TemporaryDirectory(prefix='swift.', dir=CACHE) as t:
+        with open(t + '/swift', 'w') as f: f.write(f'''#!/bin/sh
+if [ "$1" = build ]; then w=; for x in "$@"; do [ "$w" != --package-path ] || [ ! -e {q} ] || [ -e "$x/Package.resolved" ] || cp {q} "$x/"; w=$x; done; {more}fi
+if [ "$1" = --version ]; then {shlex.quote(real)} --version | sed -E "s/Swift version ([7-9]|6\\.([4-9]|[1-9][0-9]))[0-9.]*/Swift version 6.3.0/"; exit; fi
+exec {shlex.quote(real)} "$@"
+''')
+        os.chmod(t + '/swift', 0o755); env['PATH'] = t + ':' + env['PATH']
+        if subprocess.run(['xtool', 'dev', 'build', *(['-c', 'release'] if release else [])], cwd=p, env=env).returncode: die('it did not build')
+    n = [x for x in os.listdir(p + '/xtool') if x.endswith('.app')]; return max((p + '/xtool/' + x for x in n), key=os.path.getmtime)
+def slim(ipa):
+    """Programs for several kinds of processor become their arm64 part, for the phone's installer refuses those with a 32-bit one. The path of a changed copy, or None if nothing is to be done."""
+    import struct
+    def part(b):                                                                 # where arm64 lies in it: (start, length), None if it is no such file
+        n = struct.unpack('>I', b[4:8])[0] if b[:4] in (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf') and len(b) >= 8 else 0; wide = b[3:4] == b'\xbf'; k = 32 if wide else 20
+        if not 0 < n < 20 or len(b) < 8 + n * k: return None                     # Java's classes begin with the same four bytes; a version stands where the number is
+        for i in range(n):
+            t = struct.unpack('>IIQQ' if wide else '>IIII', b[8 + i * k:8 + i * k + (24 if wide else 16)])
+            if t[0] == 0x100000c and t[1] & 0xffffff != 2: return t[2:4]
+        return None
+    with zipfile.ZipFile(ipa) as z:
+        fat = {}
+        for x in z.infolist():
+            if x.file_size > 4096:
+                with z.open(x) as f: q = part(f.read(1024))
+                if q and q[0] + q[1] <= x.file_size: fat[x.filename] = q
+        if not fat: return None
+        h, to = tempfile.mkstemp('.ipa', 'slim.', CACHE)
+        with os.fdopen(h, 'wb') as o, zipfile.ZipFile(o, 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as w:
+            for x in z.infolist():
+                with z.open(x) as f:
+                    if x.filename in fat: a, n = fat[x.filename]; b = f.read(); w.writestr(x, b[a:a + n], zipfile.ZIP_DEFLATED, 1); continue
+                    y = zipfile.ZipInfo(x.filename, x.date_time); y.external_attr, y.create_system, y.compress_type, y.file_size = x.external_attr, x.create_system, x.compress_type, x.file_size
+                    with w.open(y, 'w') as g: shutil.copyfileobj(f, g, 1 << 20)
+    return to
+TARGET = None                                                                   # --target NAME: which app of an Xcode project
+def machine():
+    """[(what, which)] of this computer"""
+    def first(f, k): return next((l.split(':', 1)[1].strip() for l in open(f, errors='replace') if l.startswith(k)), '?')
+    o = dict(l.rstrip().split('=', 1) for l in open('/etc/os-release') if '=' in l); g = subprocess.run(['lspci'], capture_output=True, text=True).stdout if shutil.which('lspci') else ''
+    return [('System', o.get('PRETTY_NAME', 'Linux').strip('"') + ', Linux ' + os.uname().release), ('Processor', first('/proc/cpuinfo', 'model name')), ('Memory', f"{int(first('/proc/meminfo', 'MemTotal').split()[0]) / 2**20:.0f} GB, {int(first('/proc/meminfo', 'MemAvailable').split()[0]) / 2**20:.0f} GB free")] + [('Graphics', l.split(': ', 1)[1]) for l in g.splitlines() if re.search('VGA|3D|Display', l)]
+def report():
+    try: v = open(R + '/VERSION').read().strip()
+    except OSError: v = '?'
+    if os.path.exists(R + '/.git'): v += ' (git ' + subprocess.run(['git', '-C', R, 'rev-parse', '--short', 'HEAD'], capture_output=True, text=True).stdout.strip() + ')'
+    l = [('vPhone Launcher', v), *machine(), ('Free disk space', f'{shutil.disk_usage(DATA if os.path.exists(DATA) else R).free / 1e9:.0f} GB')]; d = devices()
+    l += [('Device', f"{x['model']}, {x['ios']}, " + (f"on, {x['memory'] / 2**30:.1f} GB" if x['on'] else 'off')) for x in d]; o = '\n'.join(f'{a}: {b}' for a, b in l) + '\n'
+    f = max((p for p in glob.glob(HOME + '/*/run.log')), key=os.path.getmtime, default=None)
+    if f:
+        with open(f, 'rb') as h: h.seek(max(0, os.path.getsize(f) - 200000)); t = h.read().replace(b'\0', b'').decode('utf8', 'replace').splitlines()[1:]
+        bad = [x for x in t[:-40] if re.search(r'unknown instruction|exception|signal \d|unsupported|fail', x)][-20:]; o += '\nLast lines that name a problem:\n' * bool(bad) + ''.join(x[:300] + '\n' for x in bad) + '\nEnd of the log:\n' + ''.join(x[:300] + '\n' for x in t[-40:])
+    h = os.path.expanduser('~'); u = os.path.basename(h)
+    for x in (h, h.replace('\\', '/'), h.replace('\\', '\\\\')): o = o.replace(x, '~')
+    o = re.sub(r'[\w.+-]+@[\w-]+\.[\w.]+', 'EMAIL', o); print(re.sub(r'(?i)(?<![A-Za-z0-9])' + re.escape(u) + r'(?![A-Za-z0-9])', 'USER', o) if len(u) > 2 else o)
+def package(p, release=False, keep=False):
+    """An .ipa of what was asked for, the file with its symbols, and the app's name."""
+    p = os.path.realpath(p); dsym = None
+    if not os.path.exists(p): die(f'{p} does not exist')
+    if os.path.isdir(p) and not p.endswith('.app'):
+        if not os.path.exists(p + '/xtool.yml'):
+            import xcode
+            try: q = xcode.find(p); p = xcode.convert(q, release, TARGET, lambda x: print(x, flush=True)) if q else die(f'{p} holds neither an Xcode project nor an xtool.yml')
+            except xcode.Failed as x: die(str(x))
+        p = build(p, release); import resources; resources.convert(p)
+    if p.endswith('.app'):
+        i = plistlib.load(open(p + '/Info.plist', 'rb')); x = i['CFBundleExecutable']; d = tempfile.mkdtemp(dir=CACHE, prefix='run.')
+        shutil.which('dsymutil') and subprocess.run(['dsymutil', f'{p}/{x}', '-o', d + '/app.dSYM'], capture_output=True); dsym = f'{d}/app.dSYM/Contents/Resources/DWARF/{x}'
+        if keep: os.makedirs(d + '/app'); shutil.copy2(f'{p}/{x}', d + '/app/')
+        with zipfile.ZipFile(d + '/app.ipa', 'w', zipfile.ZIP_DEFLATED, compresslevel=1) as z:
+            for a, _, fs in os.walk(p):
+                for f in fs: z.write(a + '/' + f, 'Payload/' + os.path.basename(p) + a[len(p):] + '/' + f)
+        return d + '/app.ipa', dsym if os.path.exists(dsym) else None, i['CFBundleIdentifier'], x, d
+    if not zipfile.is_zipfile(p): die(f'{os.path.basename(p)} is not an .ipa, or it is damaged')
+    with zipfile.ZipFile(p) as z: n = [x for x in z.namelist() if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist', x)]; i = plistlib.loads(z.read(n[0])) if n else die('no app in it')
+    x = i['CFBundleExecutable']; s = [f'{d}/Contents/Resources/DWARF/{x}' for d in (p[:-4] + '.app.dSYM', p[:-4] + '.dSYM', os.path.dirname(p) + f'/{x}.app.dSYM')]
+    return p, next((q for q in s if os.path.exists(q)), None), i['CFBundleIdentifier'], x, None
+def install(ipa, bid):
+    to = '/var/root/Library/Caches/ios-run.ipa'; print(f'Installing {bid}, {os.path.getsize(ipa) / 1e6:.1f} MB', flush=True)
+    t = time.monotonic(); c = Phone(300); thin = slim(ipa); ipa = thin or ipa; f = open(ipa, 'rb'); c.request('PUT', '/v1/files/content?path=' + to, f, {'Content-Type': 'application/octet-stream', 'Content-Length': str(os.path.getsize(ipa))}); r = c.getresponse(); b = r.read(); f.close(); thin and os.unlink(thin)
+    if r.status >= 300: die('it could not be copied: ' + b.decode(errors='replace')[:300])
+    close(bid)
+    ask('apps.install', 300, path=to); print(f'installed {bid} in {time.monotonic() - t:.1f} s')
+def run(what, everything, release):
+    ready(); ipa, dsym, bid, name, tmp = package(what, release)
+    try:
+        install(ipa, bid); keep_symbols(bid, dsym); remember(bid, what)
+        follow(name + ('+' if everything else '')); at = os.path.getsize(LOG); pid = launch(bundle_id=bid)['pid']
+        a = app(bid); print(f'{name} runs as process {pid}\n'); return tail(at, name, pid, host(a['bundle_path']) + '/' + name, dsym)
+    except KeyboardInterrupt: print(f'\n{name} goes on'); return False
+    finally: follow(''); tmp and shutil.rmtree(tmp, ignore_errors=True)
+def main(a):
+    global TARGET
+    n = f = v = kind = None
+    if a[:1] in (['-d'], ['--device']): n = a[1] if len(a) > 1 else die('-d needs a phone'); a = a[2:]
+    more = a[a.index('--') + 1:] if '--' in a else []; a = a[:a.index('--')] if '--' in a else a; everything = '--all' in a; release = '--release' in a
+    if '--ios' in a: k = a.index('--ios'); v = a[k + 1] if len(a) > k + 1 else die('--ios needs a version'); del a[k:k + 2]
+    if '--model' in a: k = a.index('--model'); kind = a[k + 1] if len(a) > k + 1 else die('--model needs a name (ios systems)'); del a[k:k + 2]
+    if '--target' in a: k = a.index('--target'); TARGET = a[k + 1] if len(a) > k + 1 else die('--target needs the name of an app in the project'); del a[k:k + 2]
+    if '--from' in a: k = a.index('--from'); f = a[k + 1] if len(a) > k + 1 else die('--from needs a phone'); del a[k:k + 2]
+    keep = None
+    if '--keep' in a: k = a.index('--keep'); keep = a[k + 1] if len(a) > k + 1 else die('--keep needs names (ios slim)'); del a[k:k + 2]
+    o = [x for x in a if x.startswith('--')]; a = [x for x in a if not x.startswith('--')]; c, *a = a or ['help']
+    if c == 'help': return print(__doc__)
+    need = {'create': 1, 'rename': 2, 'delete': 1, 'run': 1, 'debug': 1, 'logs': 1, 'open': 1, 'close': 1, 'remove': 1, 'url': 1, 'files': 1, 'tap': 2, 'drag': 4}.get(c, 0)
+    if len(a) < need: die(f'{c} needs more (ios help)')
+    if c == 'devices':
+        if '--json' in o: return print(json.dumps(devices()))
+        for x in devices(): print(f"{x['name']:24} {x['id']:20} {os_of(x['model'])} {x['ios']} {x['model']:14} " + (f"on, {x['memory'] / 2**30:.1f} GB" if x['on'] else 'off'))
+        return
+    if c == 'app':
+        if not os.path.exists(APP) and subprocess.run([R + '/app/build.sh']).returncode: die('the app could not be built')
+        return apps_window()
+    if c == 'setup': return setup([(a[0] if a else kind) or '', v or '', kind or ''])
+    if c == 'systems':
+        if '--json' in o: return print(json.dumps(offers()))
+        l = offers()
+        if '--all' in o:
+            for x in l: print(f"{x['model']:36} {os_of(x['model']):6} {x['ios']:8} {x['build']:12} {'tested' if x['tested'] else 'untested':9} {'ready' if x['ready'] else ''}".rstrip())
+            return
+        for m in dict.fromkeys(x['model'] for x in l):
+            y = [x for x in l if x['model'] == m]; print(f"{m:36} {os_of(m)} {y[0]['ios']}" + (f" to {y[-1]['ios']}" if len(y) > 1 else '') + ''.join(f"; {x['ios']} {' and '.join([w for w in ('tested', 'ready') if x[w]])}" for x in y if x['tested'] or x['ready']))
+        return print('\nios setup "MODEL" --ios VERSION gets one from Apple. Only those that say "tested" were tried here')
+    if c == 'report': return report()
+    if c == 'create': return create(' '.join(a), f, v, kind, kept(keep or '') if '--slim' in o else None, '--all-apps' in o)
+    if c == 'rename': return rename(device(a[0]), ' '.join(a[1:]))
+    if c == 'delete': return delete(device(a[0]), '--yes' in o)
+    os.makedirs(CACHE, exist_ok=True); pick(n)
+    if c == 'start': return start('--no-window' not in o)
+    if c == 'slim': return slimmer(a[0] if a else None, keep)
+    if c == 'status': return print('running' if runs() else 'not running')
+    if c == 'stop': return stop()
+    if c == 'run': return sys.exit(run(a[0], everything, release))
+    if c == 'debug' and '--window' in o: return window(['debug', os.path.realpath(a[0]) if os.path.exists(a[0]) else a[0], *[x for x in o if x != '--window']])
+    if c == 'debug': return sys.exit(attach(a[0], more) if '--attach' in o else debug(a[0], more, release))
+    if c != 'apps' or everything: ready()
+    if c == 'apps' and '--json' in o: p = projects(); print(json.dumps([{'name': x['name'], 'id': x['bundle_id'], 'version': x['version'], 'runs': bool(x['host']), 'icon': x['icon'], 'from': p.get(x['bundle_id'], '')} for x in sorted(installed(), key=lambda x: x['name'].lower()) if not x['bundle_id'].startswith('com.apple.')]))
+    elif c == 'apps':
+        l = [(x['name'], x['bundle_id'], x['version'], x['state']) for x in apps()] if everything else [(x['name'], x['bundle_id'], x['version'], 'running' if x['host'] else 'stopped') for x in installed() if not x['bundle_id'].startswith('com.apple.')]
+        for n, i, v, t in sorted(l, key=lambda x: x[0].lower()): print(n, i, t, sep='\t') if '--lines' in o else print(f'{n:24} {i:44} {v:10} {t}')
+    elif c == 'logs':
+        x = app(a[0]); n = program(x); follow(n + ('+' if everything else ''))
+        try: tail(os.path.getsize(LOG), n, x.get('host') and inside(x['host']), host(x['bundle_path']) + '/' + n)
+        except KeyboardInterrupt: pass
+        finally: follow('')
+    elif c == 'open' and '--follow' in o:
+        x = app(a[0]); n = program(x); follow(n)
+        try: at = os.path.getsize(LOG); pid = launch(bundle_id=x['bundle_id'])['pid']; print(f'{n} runs as process {pid}\n', flush=True); tail(at, n, pid, host(x['bundle_path']) + '/' + n)
+        except KeyboardInterrupt: pass
+        finally: follow('')
+    elif c == 'open': print(launch(bundle_id=app(a[0])['bundle_id'])['pid'])
+    elif c == 'close': close(app(a[0])['bundle_id'])
+    elif c == 'remove': ask('apps.uninstall', 60, bundle_id=app(a[0])['bundle_id'], force=True)
+    elif c == 'url':
+        for i in range(12):                                                    # as in launch(): soon after a start iOS is not there yet
+            try: r = ask('apps.open_url', 60, quiet=True, url=a[0])
+            except ConnectionError: r = None
+            if r is not None: break
+            time.sleep(1)
+        else: die('it did not open: ' + a[0])
+    elif c == 'files': print(host(ask('apps.data_dir', bundle_id=app(a[0])['bundle_id'])['data_path']))
+    elif c == 'shot':
+        f = a[0] if a else 'iphone.png'; t = tempfile.mktemp(suffix='.ppm'); subprocess.run([VIEW, t], check=True); b = open(t, 'rb').read(); os.unlink(t); open(f, 'wb').write(png(upright(b, lies()))); print(f)
+    elif c == 'tap' and len(a) > 2: p = spot(*a[:2]); subprocess.run([VIEW, 'touch', *p, *p, str(int(float(a[2]) * 1000))])
+    elif c in ('tap', 'drag'): subprocess.run([VIEW, 'touch', *spot(*a[:2]), *(spot(*a[2:4]) if c == 'drag' else ())])
+    elif c == 'turn':
+        if a and a[0] not in (*SIDES, 'next', 'back'): die('turn ' + ', '.join(SIDES) + ', next or back')
+        n = turn(*a[:1]); print(next(k for k, v in SIDES.items() if v == n))
+    elif c == 'fold':
+        if a and a[0] not in ('open', 'half', 'closed'): die('fold open, half or closed')
+        n = fold(*a[:1]); print('closed' if n < 10 else 'open' if n > 170 else f'half open, {n} degrees')
+    elif c == 'set' and a:
+        if len(a) != 2: die('set needs a name and a value (ios help)')
+        change(*a)
+    elif c == 'set':
+        s = settings(); print(json.dumps(s)) if '--json' in o else [print(f"{k:20} {'on' if v is True else 'off' if v is False else v}") for k, v in s.items()]
+    elif c == 'home': subprocess.run([VIEW, 'key', '12', '0x40'])
+    else: die(f'{c}? (ios help)')
+if os.name == 'nt': exec(compile(open(R + '/tools/windows/ios.py', encoding='utf8').read(), 'tools/windows/ios.py', 'exec'))
+try: main(sys.argv[1:])
+except ConnectionError as e: die('the device does not answer' + (': it is off' if not runs() else ', perhaps it is still starting') + f' ({e})')
